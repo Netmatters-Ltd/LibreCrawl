@@ -29,6 +29,7 @@ from flask_compress import Compress
 from functools import wraps
 from src.crawler import WebCrawler
 from src.core.ngram_analyzer import NgramAnalyzer
+from src.core.host_auth import parse_http_auth
 from src.settings_manager import SettingsManager
 
 NGRAM_EXPORT_FIELDS = [
@@ -929,6 +930,11 @@ def start_crawl():
     if not url:
         return jsonify({'success': False, 'error': 'URL is required'})
 
+    try:
+        http_auth = parse_http_auth(data.get('httpAuth'))
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)})
+
     user_id = session.get('user_id')
     tier = session.get('tier', 'guest')
 
@@ -967,7 +973,7 @@ def start_crawl():
 
     # Pass user_id and session_id for database persistence
     success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id,
-                                           url_list=url_list)
+                                           url_list=url_list, http_auth=http_auth)
 
     # Store crawl_id in session
     if success and crawler.crawl_id:
