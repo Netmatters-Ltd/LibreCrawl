@@ -426,6 +426,69 @@ def save_checkpoint(crawl_id, checkpoint_data):
         print(f"Error saving checkpoint: {e}")
         return False
 
+def complete_crawl_rows(crawl_id):
+    """Fill in what a crawl only learns after rows were saved.
+
+    Links and URLs are saved in batches as they are found, so a link saved
+    before its target was crawled has no target_status, and a page saved
+    before other pages linking to it were crawled has an incomplete
+    linked_from. Both are completed here from the saved rows themselves.
+    linked_from keeps the in-memory meaning: the distinct pages with an <a>
+    link to the URL, in the order they were found.
+    """
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+
+            cursor.execute('''
+                UPDATE crawl_links
+                SET target_status = (
+                    SELECT u.status_code FROM crawled_urls u
+                    WHERE u.crawl_id = crawl_links.crawl_id AND u.url = crawl_links.target_url
+                      AND u.status_code IS NOT NULL
+                    ORDER BY u.id LIMIT 1
+                )
+                WHERE crawl_id = ? AND target_status IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM crawled_urls u
+                    WHERE u.crawl_id = crawl_links.crawl_id AND u.url = crawl_links.target_url
+                      AND u.status_code IS NOT NULL
+                  )
+            ''', (crawl_id,))
+            statuses = cursor.rowcount
+
+            cursor.execute('''
+                UPDATE crawled_urls
+                SET linked_from = COALESCE((
+                    SELECT json_group_array(source_url) FROM (
+                        SELECT l.source_url FROM crawl_links l
+                        WHERE l.crawl_id = crawled_urls.crawl_id AND l.target_url = crawled_urls.url
+                          AND COALESCE(l.placement, '') != 'image'
+                        GROUP BY l.source_url
+                        ORDER BY MIN(l.id)
+                    )
+                ), '[]')
+                WHERE crawl_id = ?
+            ''', (crawl_id,))
+
+            print(f"Completed crawl {crawl_id} rows: {statuses} link statuses filled, linked_from rebuilt")
+            return True
+
+    except Exception as e:
+        print(f"Error completing crawl rows: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+
+def crawl_row_count(crawl_id):
+    """How many URL, link and issue rows a saved crawl holds"""
+    with get_db() as conn:
+        return conn.execute('''
+            SELECT (SELECT COUNT(*) FROM crawled_urls WHERE crawl_id = ?)
+                 + (SELECT COUNT(*) FROM crawl_links WHERE crawl_id = ?)
+                 + (SELECT COUNT(*) FROM crawl_issues WHERE crawl_id = ?)
+        ''', (crawl_id, crawl_id, crawl_id)).fetchone()[0]
+
 def set_crawl_status(crawl_id, status):
     """
     Update crawl status

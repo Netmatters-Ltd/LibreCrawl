@@ -17,12 +17,17 @@ def normalize_url(url):
 class LinkManager:
     """Manages link discovery, tracking, and extraction"""
 
-    def __init__(self, base_domain, event_log=None):
+    def __init__(self, base_domain, event_log=None, retain=True):
         self.base_domain = base_domain
         # Journal for incremental UI sync. Links are emitted while links_lock
         # is held so a status backfill can never be announced before the link
         # it refers to.
         self.event_log = event_log
+        # A headless crawl writes its links to the database and keeps none of
+        # them here: every link and its source page is what grew a large crawl
+        # to 10 GB. linked_from and late target statuses are then filled in
+        # from the database when the crawl finishes.
+        self.retain = retain
         self.visited_urls = set()
         self.discovered_urls = deque()
         self.all_discovered_urls = set()
@@ -57,10 +62,11 @@ class LinkManager:
             # Thread-safe checking and adding
             with self.urls_lock:
                 # Track source page for this URL
-                if clean_url not in self.source_pages:
-                    self.source_pages[clean_url] = []
-                if current_url not in self.source_pages[clean_url]:
-                    self.source_pages[clean_url].append(current_url)
+                if self.retain:
+                    if clean_url not in self.source_pages:
+                        self.source_pages[clean_url] = []
+                    if current_url not in self.source_pages[clean_url]:
+                        self.source_pages[clean_url].append(current_url)
 
                 if (clean_url not in self.visited_urls and
                     clean_url not in self.all_discovered_urls and
@@ -106,12 +112,13 @@ class LinkManager:
             except Exception:
                 continue
 
-    def collect_all_links(self, soup, source_url, crawl_results, base_url=None):
+    def collect_all_links(self, soup, source_url, status_lookup, base_url=None):
         """Collect all links for the Links tab display.
 
         base_url overrides the URL relative hrefs resolve against (for pages
         reached via redirect); source_url stays the requested URL so link
-        attribution matches the results table.
+        attribution matches the results table. status_lookup maps each URL
+        crawled so far to its status code.
 
         Returns the links newly added by this call, so callers don't have to
         diff all_links by index (which is racy with concurrent workers).
@@ -145,13 +152,6 @@ class LinkManager:
                 base_domain_clean = self.base_domain.replace('www.', '', 1)
                 is_internal = target_domain_clean == base_domain_clean
 
-                # Find the status of the target URL if we've crawled it
-                target_status = None
-                for result in crawl_results:
-                    if result['url'] == clean_url:
-                        target_status = result['status_code']
-                        break
-
                 # Determine placement (navigation, footer, body)
                 placement = self._detect_link_placement(link)
 
@@ -161,16 +161,17 @@ class LinkManager:
                     'anchor_text': anchor_text or '(no text)',
                     'is_internal': is_internal,
                     'target_domain': parsed_target.netloc,
-                    'target_status': target_status,
+                    'target_status': status_lookup.get(clean_url),
                     'placement': placement
                 }
 
                 # Track source page for this URL (for "Linked From" feature)
-                with self.urls_lock:
-                    if clean_url not in self.source_pages:
-                        self.source_pages[clean_url] = []
-                    if source_url not in self.source_pages[clean_url]:
-                        self.source_pages[clean_url].append(source_url)
+                if self.retain:
+                    with self.urls_lock:
+                        if clean_url not in self.source_pages:
+                            self.source_pages[clean_url] = []
+                        if source_url not in self.source_pages[clean_url]:
+                            self.source_pages[clean_url].append(source_url)
 
                 candidates.append(link_data)
 
@@ -204,19 +205,13 @@ class LinkManager:
                 base_domain_clean = self.base_domain.replace('www.', '', 1)
                 is_internal = target_domain_clean == base_domain_clean
 
-                target_status = None
-                for result in crawl_results:
-                    if result['url'] == clean_url:
-                        target_status = result['status_code']
-                        break
-
                 link_data = {
                     'source_url': source_url,
                     'target_url': clean_url,
                     'anchor_text': alt_text,
                     'is_internal': is_internal,
                     'target_domain': parsed_target.netloc,
-                    'target_status': target_status,
+                    'target_status': status_lookup.get(clean_url),
                     'placement': 'image'
                 }
 
@@ -234,6 +229,18 @@ class LinkManager:
         announcing a status backfill for a link the UI has not received yet.
         """
         new_links = []
+
+        if not self.retain:
+            # Every page is fetched once, so its own links are the only
+            # duplicates a source|target pair can have
+            seen = set()
+            for link_data in candidates:
+                link_key = (link_data['source_url'], link_data['target_url'])
+                if link_key not in seen:
+                    seen.add(link_key)
+                    new_links.append(link_data)
+            return new_links
+
         with self.links_lock:
             for link_data in candidates:
                 link_key = f"{link_data['source_url']}|{link_data['target_url']}"

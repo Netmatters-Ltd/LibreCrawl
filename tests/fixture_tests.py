@@ -601,6 +601,80 @@ def test_empty_alt_is_not_missing_alt():
         a.shutdown()
 
 
+def test_saved_rows_are_complete_and_headless_keeps_none():
+    """A link saved before its target was crawled used to keep a null
+    target_status in the database, so API clients reading the saved rows
+    missed broken links, and linked_from only listed the pages crawled before
+    the target was saved. A headless crawl must save the same rows while
+    holding no links, source pages or journal in memory: keeping every link
+    is what grew a large crawl to 10 GB until it was killed."""
+    import json
+    import tempfile
+    import src.crawl_db as crawl_db
+
+    site = BASE_PORT + 12
+    base = f'http://127.0.0.1:{site}'
+    routes = {
+        '/': html('<a href="/a">a</a> <a href="/b">b</a>'),
+        '/a': html('<a href="/missing">gone</a> <a href="/b">b</a>'),
+        '/b': html('<a href="/a">a</a>'),
+    }
+
+    original_db = crawl_db.DB_FILE
+    crawl_db.DB_FILE = os.path.join(tempfile.mkdtemp(), 'fixture.db')
+    crawl_db.init_crawl_tables()
+    a = serve(make_handler(routes), site)
+
+    def saved_crawl(headless):
+        crawler = WebCrawler()
+        crawler.config.update({
+            'delay': 0.02, 'concurrency': 1, 'max_urls': 50, 'max_depth': 4,
+            'crawl_external': False, 'crawl_images': False,
+            'discover_sitemaps': False, 'respect_robots': False,
+        })
+        ok, message = crawler.start_crawl(base + '/', session_id='fixture', headless=headless)
+        assert ok, message
+        deadline = time.time() + 60
+        while crawler.is_running and time.time() < deadline:
+            time.sleep(0.1)
+        assert not crawler.is_running, 'crawl did not finish within timeout'
+
+        with crawl_db.get_db() as conn:
+            links = {(r['source_url'], r['target_url']): r['target_status'] for r in conn.execute(
+                'SELECT source_url, target_url, target_status FROM crawl_links WHERE crawl_id = ?',
+                (crawler.crawl_id,))}
+            linked_from = {r['url']: sorted(json.loads(r['linked_from'])) for r in conn.execute(
+                'SELECT url, linked_from FROM crawled_urls WHERE crawl_id = ?', (crawler.crawl_id,))}
+            issues = conn.execute('SELECT COUNT(*) FROM crawl_issues WHERE crawl_id = ?',
+                                  (crawler.crawl_id,)).fetchone()[0]
+        return crawler, links, linked_from, issues
+
+    try:
+        _, links, linked_from, issues = saved_crawl(headless=False)
+        missing_status = links.get((base + '/a', base + '/missing'))
+        result('link found before its target was crawled has the target status saved',
+               missing_status == 404, f'saved {missing_status!r}')
+        result('linked_from is complete in the saved rows',
+               linked_from.get(base + '/b') == [base + '/', base + '/a'], str(linked_from.get(base + '/b')))
+
+        crawler, h_links, h_linked_from, h_issues = saved_crawl(headless=True)
+        result('headless crawl saves the same links and statuses', h_links == links,
+               f'{len(h_links)} vs {len(links)}')
+        result('headless crawl saves the same linked_from', h_linked_from == linked_from)
+        result('headless crawl saves the same number of issues', h_issues == issues, f'{h_issues} vs {issues}')
+
+        lm = crawler.link_manager
+        held = (len(lm.all_links), len(lm.links_set), len(lm.source_pages),
+                len(crawler.event_log._events), len(crawler.issue_detector.detected_issues))
+        result('headless crawl holds no links, source pages, journal or issues', held == (0, 0, 0, 0, 0),
+               f'links, link keys, source pages, events, issues = {held}')
+        extra = set().union(*(r.keys() for r in crawler.crawl_results)) - set(WebCrawler.SLIM_RESULT_FIELDS)
+        result('headless crawl keeps only slim result records', not extra, ', '.join(sorted(extra)))
+    finally:
+        a.shutdown()
+        crawl_db.DB_FILE = original_db
+
+
 def _playwright_available():
     try:
         import playwright  # noqa: F401
@@ -620,6 +694,7 @@ TESTS = (
     test_duplicate_detection_is_linear,
     test_export_formats_apply_to_every_data_type,
     test_empty_alt_is_not_missing_alt,
+    test_saved_rows_are_complete_and_headless_keeps_none,
 )
 
 
