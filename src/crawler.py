@@ -9,7 +9,7 @@ import threading
 import time
 import asyncio
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor
 from protego import Protego
@@ -1962,20 +1962,19 @@ class WebCrawler:
             elif self.config['include_extensions'] and extension not in self.config['include_extensions']:
                 return False
 
-        # Check URL patterns
-        if self.config['exclude_patterns']:
-            for pattern in self.config['exclude_patterns']:
-                if pattern and re.search(pattern, url):
-                    return False
+        # Check URL patterns. Links are matched as written, so a CMS that
+        # writes ?f%5B0%5D= is also tested decoded, as ?f[0]=, and a pattern
+        # for either form catches both.
+        candidates = {url, unquote(url)}
 
-        if self.config['include_patterns']:
-            pattern_match = False
-            for pattern in self.config['include_patterns']:
-                if pattern and re.search(pattern, url):
-                    pattern_match = True
-                    break
-            if not pattern_match:
-                return False
+        def matches(pattern):
+            return pattern and any(re.search(pattern, candidate) for candidate in candidates)
+
+        if any(matches(pattern) for pattern in self.config['exclude_patterns']):
+            return False
+
+        if self.config['include_patterns'] and not any(matches(pattern) for pattern in self.config['include_patterns']):
+            return False
 
         return True
 
